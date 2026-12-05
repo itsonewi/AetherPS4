@@ -1,0 +1,129 @@
+name: Build iOS IPA
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main ]
+    paths-ignore:
+      - '**.md'
+      - 'documents/**'
+
+concurrency:
+  group: ipa-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  ipa:
+    name: Unsigned IPA (arm64)
+    runs-on: macos-15
+    timeout-minutes: 360
+    env:
+      IOS_DEPLOYMENT_TARGET: '18.0'
+      BUILD_ROOT: ${{ github.workspace }}/runtime/build
+    steps:
+      - name: Checkout (with submodules)
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          fetch-depth: 1
+
+      - name: Toolchain info
+        run: |
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+          cmake --version
+          ninja --version
+          sysctl -n hw.ncpu
+
+      - name: Build FEXCore (iOS arm64)
+        run: |
+          set -x
+          cmake -S runtime/sources/fexcore-darwin -B "$BUILD_ROOT/fexcore-ios" -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_SYSTEM_NAME=iOS \
+            -DCMAKE_OSX_SYSROOT=iphoneos \
+            -DCMAKE_OSX_ARCHITECTURES=arm64 \
+            -DCMAKE_OSX_DEPLOYMENT_TARGET="$IOS_DEPLOYMENT_TARGET" \
+            -DBUILD_FEXCORE_ONLY=ON \
+            -DBUILD_FEXCORE_SMOKE=OFF \
+            -DENABLE_LTO=OFF \
+            -DENABLE_CCACHE=OFF \
+            -DENABLE_JEMALLOC_GLIBC_ALLOC=OFF \
+            -DENABLE_OFFLINE_TELEMETRY=OFF
+          cmake --build "$BUILD_ROOT/fexcore-ios" --target FEXCore --parallel "$(sysctl -n hw.ncpu)"
+
+      - name: Stage FEXCore static libs
+        run: |
+          set -x
+          mkdir -p "$BUILD_ROOT/shadps4-ios/fexcore-ios-libs"
+          find "$BUILD_ROOT/fexcore-ios" -name '*.a' -not -path '*/CMakeFiles/*' -exec cp -v {} "$BUILD_ROOT/shadps4-ios/fexcore-ios-libs/" \;
+          ls -la "$BUILD_ROOT/shadps4-ios/fexcore-ios-libs"
+
+      - name: Configure shadPS4 core (iOS arm64)
+        run: |
+          set -x
+          cmake -S . -B "$BUILD_ROOT/shadps4-ios" -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_SYSTEM_NAME=iOS \
+            -DCMAKE_OSX_SYSROOT=iphoneos \
+            -DCMAKE_OSX_ARCHITECTURES=arm64 \
+            -DCMAKE_OSX_DEPLOYMENT_TARGET="$IOS_DEPLOYMENT_TARGET" \
+            -DENABLE_SHADPS4_IOS_LIB=ON \
+            -DENABLE_FEX_GUEST_CPU=ON \
+            -DFEXCORE_GUEST_CPU_SOURCE_DIR="$GITHUB_WORKSPACE/runtime/sources/fexcore-darwin" \
+            -DFEXCORE_GUEST_CPU_BUILD_DIR="$BUILD_ROOT/fexcore-ios" \
+            -DENABLE_DISCORD_RPC=OFF \
+            -DENABLE_UPDATER=OFF \
+            -DENABLE_TESTS=OFF
+
+      - name: Build shadps4_ios
+        run: |
+          cmake --build "$BUILD_ROOT/shadps4-ios" --target shadps4_ios --parallel "$(sysctl -n hw.ncpu)"
+
+      - name: Regenerate Xcode project
+        run: |
+          gem install xcodeproj --no-document
+          ruby generate_project.rb
+
+      - name: Build app (unsigned)
+        run: |
+          set -o pipefail
+          mkdir -p "$GITHUB_WORKSPACE/build"
+          cd AetherPS4-iOS
+          xcodebuild \
+            -project AetherPS4-iOS.xcodeproj \
+            -scheme AetherPS4-iOS \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath "$GITHUB_WORKSPACE/build/DerivedData" \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
+            build 2>&1 | tee "$GITHUB_WORKSPACE/build/xcodebuild.log"
+
+      - name: Package IPA
+        run: |
+          set -eux
+          APP="$GITHUB_WORKSPACE/build/DerivedData/Build/Products/Release-iphoneos/AetherPS4-iOS.app"
+          test -d "$APP"
+          mkdir -p "$GITHUB_WORKSPACE/out/Payload"
+          cp -R "$APP" "$GITHUB_WORKSPACE/out/Payload/"
+          cd "$GITHUB_WORKSPACE/out"
+          zip -qry "AetherPS4-iOS.ipa" Payload
+          ls -lh "AetherPS4-iOS.ipa"
+
+      - name: Upload IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: AetherPS4-iOS-ipa
+          path: out/AetherPS4-iOS.ipa
+          if-no-files-found: error
+
+      - name: Upload build log on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-logs
+          path: |
+            build/xcodebuild.log
+            runtime/build/**
+          retention-days: 5
